@@ -42,7 +42,7 @@ match_rx(const char *rx, char *string, int n_sub,  /* char **substrings */...)
  * This is not the most efficient, or elegant way of doing this.
  */
 {
-	int r, n;
+	int r, n, ret = 1;
 	regex_t crx;
 	va_list va;
 	char **substring;
@@ -50,19 +50,23 @@ match_rx(const char *rx, char *string, int n_sub,  /* char **substrings */...)
 	sub_offsets = malloc(sizeof(regmatch_t) * (n_sub + 1));
 	memset(sub_offsets, 0, sizeof(regmatch_t) * (n_sub + 1));
 
-	if (regcomp(&crx, rx, REG_EXTENDED)) {
-		free(sub_offsets);
-		return - 1;
+	if (regcomp(&crx, rx, REG_EXTENDED))
+	{
+		ret = -1;
+		goto done;
 	}
 	r = regexec(&crx, string, n_sub + 1, sub_offsets, 0);
-	if (r != 0 && r != REG_NOMATCH) {
-		free(sub_offsets);
-		return - 1;
+	if (r != 0 && r != REG_NOMATCH)
+	{
+		ret = -1;
+		goto done;
 	}
+
 	regfree(&crx);
-	if (r == REG_NOMATCH) {
-		free(sub_offsets);
-		return 0;
+	if (r == REG_NOMATCH)
+	{
+		ret = 0;
+		goto done;
 	}
 
 	va_start(va, n_sub);
@@ -72,16 +76,16 @@ match_rx(const char *rx, char *string, int n_sub,  /* char **substrings */...)
 		substring = va_arg(va, char**);
 		if (substring != NULL)
 		{
-			if (sub_offsets[n].rm_so == -1) {
-				free(sub_offsets);
-				return - 1;
+			if (sub_offsets[n].rm_so != -1)
+			{
+				*substring = string + sub_offsets[n].rm_so;
+				*(string + sub_offsets[n].rm_eo) = 0;
 			}
-			*substring = string + sub_offsets[n].rm_so;
-			*(string + sub_offsets[n].rm_eo) = 0;
 		}
 		n++;
 	}
 	va_end(va);
+done:
 	free(sub_offsets);
-	return 1;
+	return ret;
 }

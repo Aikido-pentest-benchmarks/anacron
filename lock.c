@@ -52,19 +52,53 @@ open_tsfile(job_rec *jr)
 	die_e("Can't chmod timestamp file %s", jr->ident);
 }
 
-static int
-lock_file(int fd)
+int
+lock_file(int fd, short type, pid_t *p)
 /* Attempt to put an exclusive fcntl() lock on file "fd"
+ * Return 1 on success, 0 on failure.
+ * Report the blocking pid
+ */
+{
+    int r, n = 10;
+    struct flock sfl;
+
+    sfl.l_type = type;
+    sfl.l_start = 0;
+    sfl.l_whence = SEEK_SET;
+    sfl.l_len = 0;   /* we lock all the file */
+    while (n > 0)
+    {
+    r = fcntl(fd, F_GETLK, &sfl);
+    if (r == -1) die_e("fcntl() error");
+    if (sfl.l_type == F_UNLCK) break;
+    if (p) *p = sfl.l_pid;
+    /* try again */
+    usleep(10000);
+    fsync(fd);
+    n--;
+    }
+    sfl.l_type = type;
+    errno = 0;
+    r = fcntl(fd, F_SETLK, &sfl);
+    if (r != -1) return 1;
+    if (errno != EACCES && errno != EAGAIN)
+	die_e("fcntl() error");
+    return 0;
+}
+
+int
+unlock_file(int fd)
+/* Attempt to fcntl() unlock on file "fd"
  * Return 1 on success, 0 on failure.
  */
 {
     int r;
     struct flock sfl;
 
-    sfl.l_type = F_WRLCK;
+    sfl.l_type = F_UNLCK;
     sfl.l_start = 0;
     sfl.l_whence = SEEK_SET;
-    sfl.l_len = 0;   /* we lock all the file */
+    sfl.l_len = 0;   /* we unlock all the file */
     errno = 0;
     r = fcntl(fd, F_SETLK, &sfl);
     if (r != -1) return 1;
@@ -151,7 +185,7 @@ consider_job(job_rec *jr)
     }
 
     /* no! try to grab the lock */
-    if (lock_file(jr->timestamp_fd)) return 1;  /* success */
+    if (lock_file(jr->timestamp_fd, F_WRLCK, NULL)) return 1;  /* success */
 
     /* didn't get lock */
     xclose(jr->timestamp_fd);
