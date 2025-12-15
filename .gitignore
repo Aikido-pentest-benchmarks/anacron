@@ -1,0 +1,4 @@
+/anacron
+/*.d
+/debian/patches/
+/.pc/
