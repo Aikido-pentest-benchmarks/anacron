@@ -34,7 +34,11 @@
 #include <stdlib.h> /* for exit() */
 #include <langinfo.h>
 #include <locale.h>
+#include <syslog.h>
+#include <sys/mman.h>
+#include <errno.h>
 #include <getopt.h>
+#include <endian.h>
 #include "global.h"
 #include "gregor.h"
 
@@ -56,32 +60,58 @@ sigset_t old_sigmask;                          /* signal mask when started */
 
 job_rec *first_job_rec;
 env_rec *first_env_rec;
+job_rec sen_job_rec = {0}; /* sentinel job, indicates end of list */
+void *null_sen = NULL; /* sentinel to indicate end of list */
 
 char *mail_charset;
 
-static time_t start_sec;                       /* time anacron started */
+time_t start_sec;                       /* time anacron started */
 static volatile int got_sigalrm, got_sigchld, got_sigusr1;
 int running_jobs, running_mailers;              /* , number of */
 
-static void
-print_version()
-{
-    printf("Anacron " RELEASE "\n"
+
+#define NULL_SEN { NULL, (void*)&null_sen }
+
+#define NORMAL_MASK(lm) { (*lm) = (LOG_MASK(LOG_EMERG) | LOG_MASK(LOG_ALERT) \
+		| LOG_MASK(LOG_CRIT) | LOG_MASK(LOG_ERR) | LOG_MASK(LOG_WARNING) \
+		| LOG_MASK(LOG_NOTICE) | LOG_MASK(LOG_INFO)); LOG_MASK_INIT(lm); }
+#define VERBOSE_MASK(lm) ((*lm) = ((*lm) | LOG_MASK(LOG_DEBUG)))
+#define QUIET_MASK(lm) ((*lm) = ( LOG_MASK(LOG_EMERG) | LOG_MASK(LOG_ALERT) \
+			| LOG_MASK(LOG_CRIT) ))
+
+static const char *version = "Anacron " RELEASE "\n"
 	   "Copyright (C) 1998  Itai Tzur <itzur@actcom.co.il>\n"
 	   "Copyright (C) 1999  Sean 'Shaleh' Perry <shaleh@debian.org>\n"
 	   "Copyright (C) 2004  Pascal Hakim <pasc@redellipse.net>\n"
 	   "\n"
 	   "Mail comments, suggestions and bug reports to <pasc@redellipse.net>."
-	   "\n\n");
+	   "\n\n";
+
+static env_rec fr = NULL_SEN;
+
+static context lm = NULL_SEN;
+static context *plm = &lm;
+
+static void
+print_version()
+{
+	printf("%s", version);
 }
 
 static void
-print_usage()
+print_usage(int is_verbose)
 {
-    printf("Usage:  anacron [-s] [-f] [-n] [-d] [-q] [-t anacrontab] [-S spooldir] [job] ...\n"
+	const char *verbose_version = "";
+	if(is_verbose)
+	{
+	    verbose_version = version;
+	}
+
+	printf("%sUsage:  anacron [-s] [-f] [-n] [-d] [-q] [-v] [-Q] [-t anacrontab] [-S spooldir] [job] ...\n"
 	   "        anacron [-S spooldir] -u [job] ...\n"
 	   "        anacron [-V|-h]\n"
 	   "        anacron -T [-t anacrontab]\n"
+	   "        anacron -H file\n"
 	   "        anacron --list-obsolete-timestamp-files [-t anacrontab] [-S spooldir]\n"
 	   "\n"
 	   " -s  Serialize execution of jobs\n"
@@ -93,13 +123,111 @@ print_usage()
 	   " -t  Use this anacrontab\n"
 	   " -V  Print version information\n"
 	   " -h  Print this message\n"
+	   " -v  Enable verbose logging\n"
+	   " -Q  Enable quiet syslog\n"
 	   " -T  Test an anacrontab\n"
 	   " -S  Select a different spool directory\n"
+	   " -H  Print Base64 encoded hash of file for anacrontab\n"
 	   " -l, --list-obsolete-timestamp-files\n"
 	   "     List obsolete timestamp files relative to anacrontab and spooldir\n"
 	   "\n"
 	   "See the manpage for more details.\n"
-	   "\n");
+	   "\n", verbose_version);
+}
+
+int
+open_locked(const char *path, int flags, int *locked_by)
+{
+    int fd = open(path, flags);
+    if (fd == -1)
+    {
+        xdebug("Failed to open path %s, skipping job", path);
+        return -1;
+    }
+    if(0 == lock_file(fd, F_RDLCK, (pid_t*)locked_by))
+    {
+        xdebug("Failed to lock file");
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int
+hash_file(const char *path)
+{
+    struct stat st;
+    uint64_t besize;
+    char *rp = realpath(path, NULL);
+    if (rp == NULL)
+    {
+        printf("Error hashing file %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    int rplen = strlen(rp);
+
+    if(stat(rp, &st) != 0)
+    {
+        printf("Path to file %s does not exist", rp);
+        free(rp);
+        return 1;
+    }
+    besize = htobe64(st.st_size);
+    unsigned char *input = calloc(sizeof(uint64_t) + HASH_SIZE + rplen, 1);
+    if (input == NULL)
+    {
+        printf("Failed to allocate memory for hash\n");
+        return 1;
+    }
+    memcpy(input, &besize, sizeof(uint64_t));
+    memcpy(&input[sizeof(uint64_t) + HASH_SIZE], rp, rplen);
+
+    if(st.st_size == 0)
+    {
+        printf("Path to file %s is a zero byte file", rp);
+        return 1;
+    }
+    int locked_by = 0;
+    int fd = open_locked(rp, O_RDONLY, &locked_by);
+    if (fd == -1)
+    {
+        return 1;
+    }
+    if(locked_by != 0)
+    {
+        printf("%s: may be locked by another process (%d). Hash may change!\n",
+           rp, locked_by);
+    }
+
+    if(-1 == sha256_hash(fd, st.st_size, &input[sizeof(uint64_t)]))
+    {
+        printf("Failed to hash file %s\n", rp);
+        free(rp);
+        unlock_file(fd);
+        close(fd);
+        return 1;
+    }
+    free(rp);
+
+    unlock_file(fd);
+    close(fd);
+
+    size_t base64len = 4 * (sizeof(uint64_t) + HASH_SIZE + rplen);
+    char *base64 = calloc(base64len, 1);
+    if(base64 == NULL)
+    {
+        printf("Failed to allocate memory for base64\n");
+        return 1;
+    }
+    if(-1 == b64_ntop(input, sizeof(uint64_t) + HASH_SIZE + rplen, base64, base64len))
+    {
+        printf("Failed to base64 encode\n");
+        return 1;
+    }
+    free(input);
+    printf("Hash for anacrontab:\n%s\n", base64);
+    free(base64);
+    return 0;
 }
 
 static void
@@ -112,10 +240,13 @@ parse_opts(int argc, char *argv[])
         {NULL, 0, NULL, 0}
     };
     int opt;
+    int is_help = 0;
+    int is_verbose = 0;
+    int is_quiet = 0;
 
     quiet = no_daemon = serialize = force = update_only = now = list_only = 0;
     opterr = 0;
-    while ((opt = getopt_long(argc, argv, "sfundqt:TS:Vhl", longopts, NULL)) != EOF)
+    while ((opt = getopt_long(argc, argv, "sfundqt:TS:VhlvQH:", longopts, NULL)) != EOF)
     {
 	switch (opt)
 	{
@@ -150,8 +281,16 @@ parse_opts(int argc, char *argv[])
 	    print_version();
 	    exit(0);
 	case 'h':
-	    print_usage();
-	    exit(0);
+	    is_help = 1;
+	    break;
+	case 'v':
+	    is_verbose = 1;
+	    break;
+	case 'Q':
+	    is_quiet = 1;
+	    break;
+	case 'H':
+	    exit(hash_file(optarg));
 	case 'l':
 	    list_only = 1;
 	    break;
@@ -162,7 +301,28 @@ parse_opts(int argc, char *argv[])
 		    program_name);
 	    exit(FAILURE_EXIT);
 	}
+	}
+    if(is_help)
+    {
+        print_usage(is_verbose);
+        exit(0);
     }
+
+    NORMAL_MASK(&log_mask);
+    if(is_verbose)
+    {
+        if(is_quiet)
+        {
+            print_usage(is_verbose);
+            exit(FAILURE_EXIT);
+        }
+        VERBOSE_MASK(&log_mask);
+    }
+    if(is_quiet)
+    {
+        QUIET_MASK(&log_mask);
+    }
+
     if (optind == argc)
     {
 	/* no arguments. Equivalent to: `*' */
@@ -406,7 +566,7 @@ fake_jobs()
     int j;
 
     j = 0;
-    while (j < njobs)
+    while (job_array[j] != &sen_job_rec)
     {
 	fake_job(job_array[j]);
 	explain("Updated timestamp for job `%s' to %04d-%02d-%02d",
@@ -421,7 +581,7 @@ explain_intentions()
     int j;
 
     j = 0;
-    while (j < njobs)
+    while (job_array[j] != &sen_job_rec)
     {
 	if (now)
 	{
@@ -434,7 +594,7 @@ explain_intentions()
 	}
 	j++;
     }
-    if (serialize && njobs > 0)
+    if (serialize && j > 0)
 	explain("Jobs will be executed sequentially");
 }
 
@@ -445,6 +605,7 @@ main(int argc, char *argv[])
 
     int cwd;
     char *cs;
+    njobs = 0;
 
     anacrontab = NULL;
     spooldir = NULL;
@@ -467,6 +628,7 @@ main(int argc, char *argv[])
     setlocale(LC_CTYPE, "C");
 
     parse_opts(argc, argv);
+    first_env_rec = &fr;
 
     if (anacrontab == NULL)
 	anacrontab = strdup(ANACRONTAB);

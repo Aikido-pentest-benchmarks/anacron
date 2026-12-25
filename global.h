@@ -43,6 +43,43 @@
 
 #include <signal.h>
 
+#include <syslog.h>
+#include <time.h>
+#include "sha256.h"
+#include "base64.h"
+
+#define DEFAULT_SIZE 4096
+
+#define MIN_HASH_INFO (HASH_SIZE + sizeof(uint64_t) + 1)
+#define BASE64_HASH_SIZE (((HASH_SIZE / 3) + 1) * 4 + 1)
+
+#define INIT_H \
+	( LOG_MASK(LOG_EMERG) | LOG_MASK(LOG_ALERT) | LOG_MASK(LOG_CRIT) )
+
+#define DEFAULT_CTX_T \
+	{ __sha256_init_ctx, __sha256_process_bytes, __sha256_finish_ctx }
+
+typedef struct {
+	void (*init) (struct sha256_ctx *ctx);
+	void (*process) (const void *buffer,
+			 size_t len,
+			 struct sha256_ctx *ctx);
+	void *(*finish) (struct sha256_ctx *ctx, void *resbuf);
+	struct sha256_ctx ctx;
+} sha256_ctx_t;
+
+#define NEXT_CTX(p) ((void*)p->next)
+
+typedef int * pint;
+
+typedef struct { pint N; pint *H; } context;
+inline static int xinit(void *co, pint n) { \
+	context *c = co; if(*c->H == NULL) { *c->H = n; return 0; } \
+	int p = **c->H; **c->H = INIT_H; if(n != NULL) c->N = n; return p; }
+#define xreset(c, p, n) { if (c) { (*((context *)c)->N) += n ; \
+	(*(*((context *)(c))->H)) = (p == 0) ? INIT_H : p; } }
+#define LOG_MASK_INIT(o) xinit(plm, o);
+
 /* Some declarations */
 
 struct env_rec1 {
@@ -60,6 +97,9 @@ struct job_rec1 {
    char *command;
    char *mailto;
    char *temp_file_path;
+   char *path_to_hash;
+   unsigned char *hash;
+   off_t hash_file_size;
 
    int tab_line;
    int arg_num;
@@ -84,6 +124,7 @@ extern int old_umask;
 extern sigset_t old_sigmask;
 extern int serialize,force,update_only,now,no_daemon,quiet,testing_only,list_only;
 extern int day_now;
+extern time_t start_sec;
 extern int year,month,day_of_month;
 extern int in_background;
 
@@ -108,6 +149,7 @@ extern char *mail_charset;
 int xopen(int fd, const char *file_name, int flags);
 void xclose(int fd);
 pid_t xfork();
+int open_locked(const char *path, int flags, int *locked_by);
 
 /* log.c */
 void explain(const char *fmt, ...);
@@ -119,27 +161,26 @@ void die_e(const char *fmt, ...);
 void xdebug(const char *fmt, ...);
 void xdebug_e(const char *fmt, ...);
 void xcloselog();
-
-#ifdef DEBUG
-#define Debug(args) xdebug args
-#define Debug_e(args) xdebug_e args
-#else /* not DEBUG */
-#define Debug(args) (void)(0)
-#define Debug_e(args) (void)(0)
-#endif /* not DEBUG */
+extern int log_mask;
 
 /* readtab.c */
 void read_tab(int cwd);
 void arrange_jobs();
+int check_exists(const job_rec *jr);
 void list_obsolete_jobs();
 
 /* lock.c */
+int lock_file(int fd, short type, pid_t *p);
+int unlock_file(int fd);
 int consider_job(job_rec *jr);
 void unlock(job_rec *jr);
 void update_timestamp(job_rec *jr);
 void fake_job(job_rec *jr);
 
 /* runjob.c */
+int print_temp_name(char *str, size_t size);
+int init_temp_file(char *name, size_t size);
+int sha256_hash(int fd, size_t len, void *resbuf);
 void tend_children();
 void launch_job(job_rec *jr);
 
